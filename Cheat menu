@@ -1,0 +1,747 @@
+local Players          = game:GetService("Players")
+local TweenService     = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService       = game:GetService("RunService")
+local Workspace        = game:GetService("Workspace")
+local Lighting         = game:GetService("Lighting")
+
+local LP   = Players.LocalPlayer
+local PGui = LP:WaitForChild("PlayerGui")
+
+------------------------------------------------------------------------
+-- LIVE CONFIG
+------------------------------------------------------------------------
+local cfg = {
+    ESP=true, ESPBox=true, ESPName=true, ESPDistance=true,
+    ESPHealth=true, ESPTracer=false, ESPTeamCheck=true,
+    ESPMaxDist=2000, ESPThroughWall=true, ESPBoxType="Outline", ESPFill=false,
+
+    Aimbot=true, AimbotTeamChk=true, AimbotWallChk=false,
+    AimbotFOV=300, AimbotSmooth=1, AimbotPart="Head",
+    AimbotPredict=true, AimbotPredMs=65, AimbotLock=false,
+    AimbotKey="RMB", ShowFOV=true, SilentAim=false,
+    TriggerBot=false, TriggerDelay=80,
+
+    Speed=false, SpeedVal=24, InfJump=false,
+    Noclip=false, Fly=false, FlySpeed=60,
+    Fullbright=false, NoRecoil=false, AntiAFK=true,
+}
+
+------------------------------------------------------------------------
+-- DRAWING (safe stub if no Drawing lib)
+------------------------------------------------------------------------
+local function newDraw(cls, props)
+    if not (Drawing and Drawing.new) then
+        return setmetatable({},{__index=function() return function()end end,__newindex=function()end})
+    end
+    local d = Drawing.new(cls)
+    for k,v in pairs(props) do d[k]=v end
+    return d
+end
+
+------------------------------------------------------------------------
+-- CHEAT STATE
+------------------------------------------------------------------------
+local conns={}; local espObjects={}
+local lockedTarget=nil; local aiming=false
+local flyBody=nil; local flyGyro=nil; local noclipConn=nil
+local lastTrigger=0; local unloaded=false
+local env=(getgenv and getgenv()) or _G
+if env.FullCheatUnload then pcall(env.FullCheatUnload) end
+local function track(c) conns[#conns+1]=c; return c end
+
+------------------------------------------------------------------------
+-- CHEAT HELPERS
+------------------------------------------------------------------------
+local function cam() return Workspace.CurrentCamera end
+local function getParts(p)
+    local ch=p.Character; if not ch then return end
+    local hum=ch:FindFirstChildOfClass("Humanoid")
+    local hrp=ch:FindFirstChild("HumanoidRootPart")
+    if not hum or not hrp or hum.Health<=0 then return end
+    return ch,hum,hrp
+end
+local function isTeammate(p) return p.Team~=nil and p.Team==LP.Team end
+local function toScreen(pos)
+    local v,on=cam():WorldToViewportPoint(pos)
+    return Vector2.new(v.X,v.Y), on and v.Z>0, v.Z
+end
+local rp=RaycastParams.new()
+rp.FilterType=Enum.RaycastFilterType.Exclude; rp.IgnoreWater=true
+local function isVisible(part,char)
+    rp.FilterDescendantsInstances={LP.Character,cam()}
+    local orig=cam().CFrame.Position
+    local res=Workspace:Raycast(orig,part.Position-orig,rp)
+    return res==nil or (res.Instance and res.Instance:IsDescendantOf(char))
+end
+local function predictPos(hrp)
+    if not cfg.AimbotPredict then return hrp.Position end
+    return hrp.Position+hrp.AssemblyLinearVelocity*(cfg.AimbotPredMs/1000)
+end
+local function getHum()
+    local ch=LP.Character; if not ch then return end
+    return ch:FindFirstChildOfClass("Humanoid")
+end
+
+------------------------------------------------------------------------
+-- ESP DRAWING
+------------------------------------------------------------------------
+local ESPCol=Color3.fromHex("FF570D")
+local function createESP(p)
+    if espObjects[p] then return end
+    espObjects[p]={
+        Box   =newDraw("Square",{Thickness=1,Filled=false,Visible=false}),
+        Fill  =newDraw("Square",{Thickness=0,Filled=true,Visible=false,Transparency=0.08}),
+        CLt   =newDraw("Line",{Thickness=1.5,Visible=false}),
+        CRt   =newDraw("Line",{Thickness=1.5,Visible=false}),
+        CLb   =newDraw("Line",{Thickness=1.5,Visible=false}),
+        CRb   =newDraw("Line",{Thickness=1.5,Visible=false}),
+        CLtV  =newDraw("Line",{Thickness=1.5,Visible=false}),
+        CRtV  =newDraw("Line",{Thickness=1.5,Visible=false}),
+        CLbV  =newDraw("Line",{Thickness=1.5,Visible=false}),
+        CRbV  =newDraw("Line",{Thickness=1.5,Visible=false}),
+        Name  =newDraw("Text",{Size=13,Center=true,Outline=true,Color=Color3.new(1,1,1),Visible=false}),
+        Dist  =newDraw("Text",{Size=11,Center=true,Outline=true,Color=Color3.fromRGB(180,180,180),Visible=false}),
+        HBg   =newDraw("Line",{Thickness=3,Color=Color3.fromRGB(30,30,30),Visible=false}),
+        HBar  =newDraw("Line",{Thickness=3,Visible=false}),
+        Tracer=newDraw("Line",{Thickness=1,Visible=false}),
+        Out   =newDraw("Square",{Thickness=2,Filled=false,Color=Color3.new(0,0,0),Visible=false}),
+    }
+end
+local function hideESP(o) for _,d in pairs(o) do pcall(function() d.Visible=false end) end end
+local function removeESP(p)
+    local o=espObjects[p]; if not o then return end
+    for _,d in pairs(o) do pcall(function() d:Remove() end) end
+    espObjects[p]=nil
+end
+local CK={"CLt","CRt","CLb","CRb","CLtV","CRtV","CLbV","CRbV"}
+local function drawCorners(o,x,y,w,h,col)
+    local cw,ch=w*.25,h*.25
+    o.CLt.From=Vector2.new(x,y);       o.CLt.To=Vector2.new(x+cw,y)
+    o.CRt.From=Vector2.new(x+w,y);     o.CRt.To=Vector2.new(x+w-cw,y)
+    o.CLb.From=Vector2.new(x,y+h);     o.CLb.To=Vector2.new(x+cw,y+h)
+    o.CRb.From=Vector2.new(x+w,y+h);   o.CRb.To=Vector2.new(x+w-cw,y+h)
+    o.CLtV.From=Vector2.new(x,y);      o.CLtV.To=Vector2.new(x,y+ch)
+    o.CRtV.From=Vector2.new(x+w,y);    o.CRtV.To=Vector2.new(x+w,y+ch)
+    o.CLbV.From=Vector2.new(x,y+h);    o.CLbV.To=Vector2.new(x,y+h-ch)
+    o.CRbV.From=Vector2.new(x+w,y+h);  o.CRbV.To=Vector2.new(x+w,y+h-ch)
+    for _,k in ipairs(CK) do o[k].Color=col; o[k].Visible=true end
+end
+local function hideCorners(o) for _,k in ipairs(CK) do o[k].Visible=false end end
+
+local function updateESP(p,obj)
+    if not cfg.ESP then hideESP(obj) return end
+    if cfg.ESPTeamCheck and isTeammate(p) then hideESP(obj) return end
+    local ch,hum,hrp=getParts(p); if not hrp then hideESP(obj) return end
+    local dist=(cam().CFrame.Position-hrp.Position).Magnitude
+    if dist>cfg.ESPMaxDist then hideESP(obj) return end
+    if not cfg.ESPThroughWall and not isVisible(hrp,ch) then hideESP(obj) return end
+    local top,topOn=toScreen(hrp.Position+Vector3.new(0,3,0))
+    local bot,botOn=toScreen(hrp.Position-Vector3.new(0,3.5,0))
+    if not(topOn and botOn) then hideESP(obj) return end
+    local height=math.abs(bot.Y-top.Y); local width=height*0.6
+    local x=top.X-width*0.5
+    local isLock=(p==lockedTarget)
+    local col=isLock and Color3.fromRGB(255,255,0) or ESPCol
+
+    obj.Out.Visible=cfg.ESPBox and cfg.ESPBoxType=="Outline"
+    obj.Out.Size=Vector2.new(width+2,height+2); obj.Out.Position=Vector2.new(x-1,top.Y-1)
+
+    if cfg.ESPBoxType=="Outline" then
+        obj.Box.Visible=cfg.ESPBox; obj.Box.Color=col
+        obj.Box.Size=Vector2.new(width,height); obj.Box.Position=Vector2.new(x,top.Y)
+        hideCorners(obj)
+    else
+        obj.Box.Visible=false; obj.Out.Visible=false
+        if cfg.ESPBox then drawCorners(obj,x,top.Y,width,height,col) else hideCorners(obj) end
+    end
+    obj.Fill.Visible=cfg.ESPBox and cfg.ESPFill; obj.Fill.Color=col
+    obj.Fill.Size=Vector2.new(width,height); obj.Fill.Position=Vector2.new(x,top.Y)
+    obj.Name.Visible=cfg.ESPName
+    obj.Name.Text=isLock and(" "..p.DisplayName) or p.DisplayName
+    obj.Name.Color=isLock and Color3.fromRGB(255,255,0) or Color3.new(1,1,1)
+    obj.Name.Position=Vector2.new(top.X,top.Y-16)
+    obj.Dist.Visible=cfg.ESPDistance
+    obj.Dist.Text=string.format("[%d]",math.floor(dist)); obj.Dist.Position=Vector2.new(top.X,bot.Y+3)
+    local ratio=math.clamp(hum.Health/math.max(hum.MaxHealth,1),0,1)
+    local hbX=x-6
+    obj.HBg.Visible=cfg.ESPHealth; obj.HBg.From=Vector2.new(hbX,top.Y); obj.HBg.To=Vector2.new(hbX,top.Y+height)
+    obj.HBar.Visible=cfg.ESPHealth
+    obj.HBar.Color=Color3.fromRGB(math.floor(255-255*ratio),math.floor(255*ratio),0)
+    obj.HBar.From=Vector2.new(hbX,top.Y+height); obj.HBar.To=Vector2.new(hbX,top.Y+height-height*ratio)
+    obj.Tracer.Visible=cfg.ESPTracer; obj.Tracer.Color=col
+    local vp=cam().ViewportSize
+    obj.Tracer.From=Vector2.new(vp.X*.5,vp.Y); obj.Tracer.To=Vector2.new(top.X,bot.Y)
+end
+
+------------------------------------------------------------------------
+-- AIMBOT
+------------------------------------------------------------------------
+local fovCircle=newDraw("Circle",{NumSides=128,Thickness=1,Filled=false,Color=Color3.new(1,1,1),Visible=false})
+local aimDot   =newDraw("Circle",{NumSides=32,Radius=3,Thickness=0,Filled=true,Color=ESPCol,Visible=false})
+
+local function aimKeyHeld()
+    local k=cfg.AimbotKey
+    if k=="RMB" then return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) end
+    if k=="LMB" then return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) end
+    local kc=Enum.KeyCode[k]; if kc then return UserInputService:IsKeyDown(kc) end
+    return false
+end
+local function getClosestTarget()
+    local mouse=UserInputService:GetMouseLocation()
+    if cfg.AimbotLock and lockedTarget and lockedTarget.Character then
+        local ch,_,hrp=getParts(lockedTarget)
+        if ch then return lockedTarget,ch:FindFirstChild(cfg.AimbotPart) or hrp,hrp end
+        lockedTarget=nil
+    end
+    local best,bestD,bestP,bestHRP=nil,cfg.AimbotFOV,nil,nil
+    for _,p in ipairs(Players:GetPlayers()) do
+        if p~=LP and not(cfg.AimbotTeamChk and isTeammate(p)) then
+            local ch,_,hrp=getParts(p)
+            if ch and hrp then
+                local part=ch:FindFirstChild(cfg.AimbotPart) or hrp
+                local pos,on=toScreen(predictPos(hrp))
+                if on then
+                    local d=(pos-mouse).Magnitude
+                    if d<bestD and (not cfg.AimbotWallChk or isVisible(part,ch)) then
+                        best,bestD,bestP,bestHRP=p,d,part,hrp
+                    end
+                end
+            end
+        end
+    end
+    if best and cfg.AimbotLock then lockedTarget=best end
+    return best,bestP,bestHRP
+end
+local function aimAt(part,hrp)
+    local c=cam(); local target=hrp and predictPos(hrp) or part.Position
+    local smooth=math.max(cfg.AimbotSmooth,1)
+    if cfg.SilentAim then
+        c.CFrame=c.CFrame:Lerp(CFrame.lookAt(c.CFrame.Position,target),1/smooth); return
+    end
+    if mousemoverel then
+        local vp=c.ViewportSize; local center=Vector2.new(vp.X*.5,vp.Y*.5)
+        local pos,on=toScreen(target); if not on then return end
+        local delta=pos-center
+        mousemoverel(delta.X/smooth,delta.Y/smooth)
+    else
+        c.CFrame=c.CFrame:Lerp(CFrame.lookAt(c.CFrame.Position,target),1/smooth)
+    end
+end
+
+------------------------------------------------------------------------
+-- MOVEMENT SYSTEMS
+------------------------------------------------------------------------
+local function applySpeed()
+    local hum=getHum(); if not hum then return end
+    hum.WalkSpeed=cfg.Speed and cfg.SpeedVal or 16
+end
+local function setupInfJump(ch)
+    if not ch then return end
+    local hum=ch:FindFirstChildOfClass("Humanoid"); if not hum then return end
+    hum:GetPropertyChangedSignal("FloorMaterial"):Connect(function()
+        if cfg.InfJump and hum.FloorMaterial==Enum.Material.Air then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end)
+end
+setupInfJump(LP.Character)
+track(LP.CharacterAdded:Connect(function(ch) task.wait(0.1); setupInfJump(ch); applySpeed() end))
+
+local function setNoclip(on)
+    if noclipConn then pcall(function() noclipConn:Disconnect() end); noclipConn=nil end
+    if on then
+        noclipConn=track(RunService.Stepped:Connect(function()
+            local ch=LP.Character; if not ch then return end
+            for _,p in ipairs(ch:GetDescendants()) do
+                if p:IsA("BasePart") then p.CanCollide=false end
+            end
+        end))
+    else
+        local ch=LP.Character; if ch then
+            for _,p in ipairs(ch:GetDescendants()) do
+                if p:IsA("BasePart") then p.CanCollide=true end
+            end
+        end
+    end
+end
+
+local function setFly(on)
+    local ch=LP.Character; if not ch then return end
+    local hrp=ch:FindFirstChild("HumanoidRootPart")
+    local hum=ch:FindFirstChildOfClass("Humanoid")
+    if not hrp or not hum then return end
+    if on then
+        hum.PlatformStand=true
+        if not flyBody then flyBody=Instance.new("BodyVelocity"); flyBody.MaxForce=Vector3.new(1e5,1e5,1e5); flyBody.Velocity=Vector3.zero; flyBody.Parent=hrp end
+        if not flyGyro then flyGyro=Instance.new("BodyGyro"); flyGyro.MaxTorque=Vector3.new(1e5,1e5,1e5); flyGyro.D=100; flyGyro.Parent=hrp end
+    else
+        hum.PlatformStand=false
+        if flyBody then flyBody:Destroy(); flyBody=nil end
+        if flyGyro then flyGyro:Destroy(); flyGyro=nil end
+    end
+end
+
+local origAmb=Lighting.Ambient; local origBright=Lighting.Brightness
+local function setFullbright(on)
+    if on then Lighting.Brightness=10; Lighting.ClockTime=14; Lighting.Ambient=Color3.new(1,1,1)
+    else Lighting.Brightness=origBright; Lighting.Ambient=origAmb end
+end
+
+local function setAntiAFK(on)
+    -- virtual input trick to prevent AFK kick
+end
+
+------------------------------------------------------------------------
+-- MAIN LOOP
+------------------------------------------------------------------------
+track(RunService.RenderStepped:Connect(function()
+    if unloaded then return end
+    for _,p in ipairs(Players:GetPlayers()) do
+        if p~=LP then createESP(p); updateESP(p,espObjects[p]) end
+    end
+    local mouse=UserInputService:GetMouseLocation()
+    fovCircle.Visible=cfg.Aimbot and cfg.ShowFOV; fovCircle.Radius=cfg.AimbotFOV; fovCircle.Position=mouse
+    aimDot.Visible=cfg.Aimbot; aimDot.Position=mouse
+    aiming=aimKeyHeld()
+    if cfg.Aimbot and aiming then
+        local target,part,hrp=getClosestTarget()
+        if target and part then
+            aimAt(part,hrp)
+            if cfg.TriggerBot then
+                local now=tick()*1000
+                if now-lastTrigger>=cfg.TriggerDelay then
+                    local _,ch2=getParts(target)
+                    if ch2 and isVisible(part,target.Character) then
+                        if mouse1click then mouse1click() end; lastTrigger=now
+                    end
+                end
+            end
+        else if not cfg.AimbotLock then lockedTarget=nil end end
+    else if not cfg.AimbotLock then lockedTarget=nil end end
+    applySpeed(); setFullbright(cfg.Fullbright)
+    if cfg.Fly and flyBody and flyGyro then
+        local c=cam(); local mv=Vector3.zero; local spd=cfg.FlySpeed
+        local uis=UserInputService
+        if uis:IsKeyDown(Enum.KeyCode.W) then mv=mv+c.CFrame.LookVector end
+        if uis:IsKeyDown(Enum.KeyCode.S) then mv=mv-c.CFrame.LookVector end
+        if uis:IsKeyDown(Enum.KeyCode.A) then mv=mv-c.CFrame.RightVector end
+        if uis:IsKeyDown(Enum.KeyCode.D) then mv=mv+c.CFrame.RightVector end
+        if uis:IsKeyDown(Enum.KeyCode.Space) then mv=mv+Vector3.new(0,1,0) end
+        if uis:IsKeyDown(Enum.KeyCode.LeftControl) then mv=mv-Vector3.new(0,1,0) end
+        flyBody.Velocity=mv.Magnitude>0 and mv.Unit*spd or Vector3.zero; flyGyro.CFrame=c.CFrame
+    end
+end))
+track(Players.PlayerRemoving:Connect(function(p) if lockedTarget==p then lockedTarget=nil end; removeESP(p) end))
+
+------------------------------------------------------------------------
+-- UI TOKENS
+------------------------------------------------------------------------
+local C={
+    BG=Color3.fromHex("101010"), Sidebar=Color3.fromHex("171717"),
+    Panel=Color3.fromHex("1D1D1D"), Panel2=Color3.fromHex("252525"),
+    Accent=Color3.fromHex("FF570D"), AccentDim=Color3.fromHex("7A2A06"),
+    White=Color3.new(1,1,1), Sub=Color3.fromHex("888888"),
+    Border=Color3.fromHex("333333"), Off=Color3.fromHex("2E2E2E"),
+    Danger=Color3.fromHex("BB3333"),
+}
+local FONT=Enum.Font.GothamBold; local FONTR=Enum.Font.Gotham
+local TI=TweenInfo.new(0.15,Enum.EasingStyle.Quad)
+
+------------------------------------------------------------------------
+-- UI HELPERS
+------------------------------------------------------------------------
+local function tw(o,p) TweenService:Create(o,TI,p):Play() end
+local function mkCorner(par,r) local c=Instance.new("UICorner",par); c.CornerRadius=r or UDim.new(0,6) end
+local function mkPad(par,t,b,l,r)
+    local u=Instance.new("UIPadding",par)
+    u.PaddingTop=UDim.new(0,t or 0); u.PaddingBottom=UDim.new(0,b or 0)
+    u.PaddingLeft=UDim.new(0,l or 0); u.PaddingRight=UDim.new(0,r or 0)
+end
+local function mkStroke(par,col,th)
+    local s=Instance.new("UIStroke",par)
+    s.Color=col or C.Border; s.Thickness=th or 1; s.ApplyStrokeMode=Enum.ApplyStrokeMode.Border
+end
+local function mkList(par,dir,gap)
+    local l=Instance.new("UIListLayout",par)
+    l.FillDirection=dir or Enum.FillDirection.Vertical
+    l.Padding=UDim.new(0,gap or 0); l.SortOrder=Enum.SortOrder.LayoutOrder
+    return l
+end
+local function mkFrame(par,sz,pos,col)
+    local f=Instance.new("Frame"); f.Parent=par; f.Size=sz
+    f.Position=pos or UDim2.new(); f.BackgroundColor3=col or C.Panel
+    f.BorderSizePixel=0; return f
+end
+local function mkLabel(par,txt,tsz,col,fnt,xa)
+    local l=Instance.new("TextLabel"); l.Parent=par; l.Text=txt
+    l.TextSize=tsz or 13; l.TextColor3=col or C.White; l.Font=fnt or FONTR
+    l.BackgroundTransparency=1
+    l.TextXAlignment=xa or Enum.TextXAlignment.Left
+    l.TextYAlignment=Enum.TextYAlignment.Center; l.Size=UDim2.new(1,0,1,0)
+    return l
+end
+local function mkBtn(par,sz,pos,col)
+    local b=Instance.new("TextButton"); b.Parent=par; b.Size=sz
+    b.Position=pos or UDim2.new(); b.BackgroundColor3=col or C.Panel2
+    b.BorderSizePixel=0; b.Text=""; b.AutoButtonColor=false; return b
+end
+local function mkHov(b,n,h)
+    b.MouseEnter:Connect(function() tw(b,{BackgroundColor3=h}) end)
+    b.MouseLeave:Connect(function() tw(b,{BackgroundColor3=n}) end)
+end
+
+------------------------------------------------------------------------
+-- ROOT  — NO GroupTransparency, NO ClipsDescendants on main panels
+------------------------------------------------------------------------
+local W,H=900,540
+local SGui=Instance.new("ScreenGui")
+SGui.Name="AdvancedMenu"; SGui.ResetOnSpawn=false
+SGui.IgnoreGuiInset=true; SGui.DisplayOrder=9999; SGui.Parent=PGui
+
+-- Shadow layer
+local shadow=mkFrame(SGui,UDim2.fromOffset(W+8,H+8),
+    UDim2.new(0.5,-(W+8)/2,0.5,-(H+8)/2),Color3.fromRGB(0,0,0))
+shadow.BackgroundTransparency=0.6; mkCorner(shadow,UDim.new(0,12))
+
+local Main=mkFrame(SGui,UDim2.fromOffset(W,H),
+    UDim2.new(0.5,-W/2,0.5,-H/2),C.BG)
+mkCorner(Main,UDim.new(0,10)); mkStroke(Main,C.Border,1)
+-- NO GroupTransparency — was making everything invisible
+
+------------------------------------------------------------------------
+-- SIDEBAR  180px
+------------------------------------------------------------------------
+local SB=mkFrame(Main,UDim2.new(0,180,1,0),UDim2.new(),C.Sidebar)
+mkCorner(SB,UDim.new(0,10))
+-- right-edge patch so corners don't show on the right side
+local sbPatch=mkFrame(SB,UDim2.new(0,12,1,0),UDim2.new(1,-12,0,0),C.Sidebar)
+
+-- Logo
+local logoH=52
+local logo=mkFrame(SB,UDim2.new(1,0,0,logoH),UDim2.new(),C.Sidebar)
+local logoLbl=mkLabel(logo,"◈  CHEAT NI JAYSON",13,C.Accent,FONT,Enum.TextXAlignment.Left)
+logoLbl.Size=UDim2.new(1,-12,1,0); logoLbl.Position=UDim2.fromOffset(14,0)
+local accentLine=mkFrame(logo,UDim2.new(1,0,0,2),UDim2.new(0,0,1,-2),C.Accent)
+local ag=Instance.new("UIGradient",accentLine)
+ag.Color=ColorSequence.new({ColorSequenceKeypoint.new(0,C.Accent),ColorSequenceKeypoint.new(1,Color3.fromHex("FF0D6B"))})
+
+-- Nav scroll
+local navSF=Instance.new("ScrollingFrame")
+navSF.Parent=SB; navSF.Size=UDim2.new(1,0,1,-logoH)
+navSF.Position=UDim2.fromOffset(0,logoH)
+navSF.BackgroundTransparency=1; navSF.BorderSizePixel=0
+navSF.ScrollBarThickness=2; navSF.ScrollBarImageColor3=C.Accent
+navSF.CanvasSize=UDim2.new(); navSF.AutomaticCanvasSize=Enum.AutomaticSize.Y
+mkPad(navSF,8,8,0,0); mkList(navSF,Enum.FillDirection.Vertical,2)
+
+------------------------------------------------------------------------
+-- CONTENT AREA  (right of sidebar)
+------------------------------------------------------------------------
+local CA=mkFrame(Main,UDim2.new(1,-180,1,0),UDim2.fromOffset(180,0),C.BG)
+
+-- Header bar
+local HDR=mkFrame(CA,UDim2.new(1,0,0,46),UDim2.new(),C.Panel)
+mkFrame(HDR,UDim2.new(1,0,0,1),UDim2.new(0,0,1,-1),C.Border) -- bottom border
+
+local hLbl=mkLabel(HDR,"◈  FULL CHEAT  —  Roblox",14,C.Accent,FONT,Enum.TextXAlignment.Left)
+hLbl.Size=UDim2.new(1,-110,1,0); hLbl.Position=UDim2.fromOffset(14,0)
+
+local function hdrBtn(glyph,xOff)
+    local b=mkBtn(HDR,UDim2.fromOffset(28,28),UDim2.new(1,xOff,0,9),C.Panel2)
+    mkCorner(b,UDim.new(0,5)); mkStroke(b,C.Border)
+    local l=mkLabel(b,glyph,13,C.Sub,FONT,Enum.TextXAlignment.Center)
+    l.Size=UDim2.new(1,0,1,0); mkHov(b,C.Panel2,C.Border); return b
+end
+local minBtn=hdrBtn("−",-64); local closeBtn=hdrBtn("✕",-34)
+
+closeBtn.MouseButton1Click:Connect(function()
+    Main.Visible=false; shadow.Visible=false
+end)
+local minimized=false
+minBtn.MouseButton1Click:Connect(function()
+    minimized=not minimized
+    CA.Visible=not minimized
+end)
+
+-- Drag via header
+local dragging,dStart,dRoot=false,nil,nil
+HDR.InputBegan:Connect(function(i)
+    if i.UserInputType==Enum.UserInputType.MouseButton1 then
+        dragging=true; dStart=i.Position; dRoot=Main.Position
+    end
+end)
+track(UserInputService.InputChanged:Connect(function(i)
+    if dragging and i.UserInputType==Enum.UserInputType.MouseMovement then
+        local d=i.Position-dStart
+        Main.Position=UDim2.fromOffset(dRoot.X.Offset+d.X,dRoot.Y.Offset+d.Y)
+        shadow.Position=UDim2.fromOffset(dRoot.X.Offset+d.X-4,dRoot.Y.Offset+d.Y+4)
+    end
+end))
+track(UserInputService.InputEnded:Connect(function(i)
+    if i.UserInputType==Enum.UserInputType.MouseButton1 then dragging=false end
+end))
+
+-- Content frame below header
+local CF=mkFrame(CA,UDim2.new(1,0,1,-46),UDim2.fromOffset(0,46),C.BG)
+mkPad(CF,10,10,10,10); mkList(CF,Enum.FillDirection.Horizontal,10)
+
+------------------------------------------------------------------------
+-- TAB PANELS  — built BEFORE sidebar buttons so switchTab can ref them
+------------------------------------------------------------------------
+local tabDefs={
+    {id="esp",   lbl="ESP",       icon=""},
+    {id="aimbot",lbl="Aimbot",    icon=""},
+    {id="move",  lbl="Movement",  icon=""},
+    {id="visual",lbl="Visual",    icon=""},
+    {id="misc",  lbl="Misc",      icon="⚙"},
+}
+
+local panels={}; local tabPanels={}
+
+local function mkColumn(parent)
+    local sf=Instance.new("ScrollingFrame")
+    sf.Parent=parent; sf.Size=UDim2.new(0.5,-5,1,0)
+    sf.BackgroundTransparency=1; sf.BorderSizePixel=0
+    sf.ScrollBarThickness=2; sf.ScrollBarImageColor3=C.Accent
+    sf.CanvasSize=UDim2.new(); sf.AutomaticCanvasSize=Enum.AutomaticSize.Y
+    mkList(sf,Enum.FillDirection.Vertical,6); return sf
+end
+
+for _,def in ipairs(tabDefs) do
+    -- panel fills CF completely; visibility toggled by switchTab
+    local panel=mkFrame(CF,UDim2.new(1,0,1,0),UDim2.new(),C.BG)
+    panel.Name=def.id; panel.Visible=false
+    mkList(panel,Enum.FillDirection.Horizontal,10)
+    local L=mkColumn(panel); local R=mkColumn(panel)
+    panels[def.id]={panel=panel,L=L,R=R}
+    tabPanels[def.id]=panel
+end
+
+------------------------------------------------------------------------
+-- SIDEBAR BUTTONS
+------------------------------------------------------------------------
+local sideTabBtns={}; local activeTab="esp"
+
+local function switchTab(id)
+    activeTab=id
+    for tid,t in pairs(sideTabBtns) do
+        local on=(tid==id)
+        tw(t.btn,{BackgroundColor3=on and C.Panel2 or C.Sidebar})
+        tw(t.lbl,{TextColor3=on and C.White or C.Sub})
+        tw(t.ic, {TextColor3=on and C.Accent or C.Sub})
+        t.ind.Visible=on
+    end
+    for tid,panel in pairs(tabPanels) do panel.Visible=(tid==id) end
+end
+
+for _,def in ipairs(tabDefs) do
+    local b=mkBtn(navSF,UDim2.new(1,-8,0,38),nil,C.Sidebar)
+    mkCorner(b,UDim.new(0,6)); mkPad(b,0,0,10,0)
+    local ind=mkFrame(b,UDim2.fromOffset(3,22),UDim2.new(0,0,0.5,-11),C.Accent)
+    mkCorner(ind,UDim.new(1,0)); ind.Visible=false
+    local row=mkFrame(b,UDim2.new(1,-16,1,0),UDim2.fromOffset(16,0),Color3.new())
+    row.BackgroundTransparency=true
+    mkList(row,Enum.FillDirection.Horizontal,8)
+    local ic=mkLabel(row,def.icon,13,C.Sub,FONT,Enum.TextXAlignment.Center)
+    ic.Size=UDim2.fromOffset(16,38); ic.LayoutOrder=1
+    local lbl2=mkLabel(row,def.lbl,13,C.Sub,FONTR,Enum.TextXAlignment.Left)
+    lbl2.Size=UDim2.new(1,-24,1,0); lbl2.LayoutOrder=2
+    sideTabBtns[def.id]={btn=b,lbl=lbl2,ic=ic,ind=ind}
+    mkHov(b,C.Sidebar,C.Panel)
+    b.MouseButton1Click:Connect(function() switchTab(def.id) end)
+end
+
+------------------------------------------------------------------------
+-- WIDGET FACTORY
+------------------------------------------------------------------------
+local elemOrd={}
+local function no(col) local id=tostring(col); elemOrd[id]=(elemOrd[id] or 0)+1; return elemOrd[id] end
+
+local function secLabel(col,text)
+    local f=mkFrame(col,UDim2.new(1,0,0,22),nil,Color3.new())
+    f.BackgroundTransparency=1; f.LayoutOrder=no(col)
+    local l=mkLabel(f,"▸ "..text,11,C.Accent,FONT,Enum.TextXAlignment.Left)
+    l.Position=UDim2.fromOffset(2,0)
+    local sep=mkFrame(f,UDim2.new(1,0,0,1),UDim2.new(0,0,1,-1),C.Accent)
+    sep.BackgroundTransparency=0.75
+end
+
+local function card(col,h)
+    local f=mkFrame(col,UDim2.new(1,0,0,h or 36),nil,C.Panel)
+    f.LayoutOrder=no(col); mkCorner(f); mkStroke(f,C.Border); return f
+end
+
+-- Toggle
+local function mkToggle(col,text,cfgKey,onChange)
+    local c=card(col,36); mkPad(c,0,0,10,10)
+    mkLabel(c,text,13,C.White,FONTR).Size=UDim2.new(1,-50,1,0)
+    local state=cfg[cfgKey]
+    local pill=mkFrame(c,UDim2.fromOffset(36,18),UDim2.new(1,-46,0.5,-9),state and C.Accent or C.Off)
+    mkCorner(pill,UDim.new(1,0))
+    local knob=mkFrame(pill,UDim2.fromOffset(14,14),UDim2.fromOffset(state and 20 or 2,2),C.White)
+    mkCorner(knob,UDim.new(1,0))
+    local b=mkBtn(c,UDim2.new(1,0,1,0),nil,Color3.new()); b.BackgroundTransparency=1
+    b.MouseButton1Click:Connect(function()
+        cfg[cfgKey]=not cfg[cfgKey]
+        tw(pill,{BackgroundColor3=cfg[cfgKey] and C.Accent or C.Off})
+        tw(knob,{Position=UDim2.fromOffset(cfg[cfgKey] and 20 or 2,2)})
+        if onChange then onChange(cfg[cfgKey]) end
+    end)
+end
+
+-- Slider
+local function mkSlider(col,text,cfgKey,mn,mx,step,sfx,onChange)
+    local c=card(col,52); mkPad(c,6,6,10,10)
+    local function fmt(v) return string.format("%s: %s%s",text,tostring(v),sfx or "") end
+    local lbl2=mkLabel(c,fmt(cfg[cfgKey]),12,C.White,FONTR); lbl2.Size=UDim2.new(1,0,0,16)
+    local tr=mkFrame(c,UDim2.new(1,0,0,6),UDim2.new(0,0,0,24),C.Panel2); mkCorner(tr,UDim.new(0,3))
+    local a0=math.clamp((cfg[cfgKey]-mn)/(mx-mn),0,1)
+    local fi=mkFrame(tr,UDim2.fromScale(a0,1),nil,C.Accent); mkCorner(fi,UDim.new(0,3))
+    local hd=mkFrame(tr,UDim2.fromOffset(14,14),UDim2.new(a0,0,0.5,-7),C.White); mkCorner(hd,UDim.new(1,0))
+    local sliding=false
+    local function setV(x)
+        local a=math.clamp((x-tr.AbsolutePosition.X)/tr.AbsoluteSize.X,0,1)
+        cfg[cfgKey]=math.floor(mn+a*(mx-mn)/step+0.5)*step
+        cfg[cfgKey]=math.clamp(cfg[cfgKey],mn,mx)
+        fi.Size=UDim2.fromScale(a,1); hd.Position=UDim2.new(a,0,0.5,-7); lbl2.Text=fmt(cfg[cfgKey])
+        if onChange then onChange(cfg[cfgKey]) end
+    end
+    tr.InputBegan:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then sliding=true;setV(i.Position.X) end end)
+    track(UserInputService.InputChanged:Connect(function(i) if sliding and i.UserInputType==Enum.UserInputType.MouseMovement then setV(i.Position.X) end end))
+    track(UserInputService.InputEnded:Connect(function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then sliding=false end end))
+end
+
+-- Cycle
+local function mkCycle(col,text,cfgKey,options,onChange)
+    local c=card(col,36); mkPad(c,0,0,10,10)
+    mkLabel(c,text,13,C.White,FONTR).Size=UDim2.new(0.5,0,1,0)
+    local vb=mkBtn(c,UDim2.fromOffset(130,24),UDim2.new(1,-138,0.5,-12),C.AccentDim)
+    mkCorner(vb,UDim.new(0,4))
+    local vl=mkLabel(vb,"◀  "..tostring(cfg[cfgKey]).."  ▶",11,C.White,FONT,Enum.TextXAlignment.Center)
+    vl.Size=UDim2.new(1,0,1,0)
+    vb.MouseButton1Click:Connect(function()
+        local idx=table.find(options,cfg[cfgKey]) or 0
+        cfg[cfgKey]=options[idx%#options+1]
+        vl.Text="◀  "..tostring(cfg[cfgKey]).."  ▶"
+        if onChange then onChange(cfg[cfgKey]) end
+    end)
+end
+
+-- Keybind
+local function mkKeybind(col,text,cfgKey)
+    local c=card(col,36); mkPad(c,0,0,10,10)
+    mkLabel(c,text,13,C.White,FONTR).Size=UDim2.new(1,-90,1,0)
+    local kb=mkBtn(c,UDim2.fromOffset(80,24),UDim2.new(1,-88,0.5,-12),C.Panel2)
+    mkCorner(kb,UDim.new(0,4)); mkStroke(kb,C.Border)
+    local kl=mkLabel(kb,tostring(cfg[cfgKey]),11,C.Accent,FONT,Enum.TextXAlignment.Center)
+    kl.Size=UDim2.new(1,0,1,0)
+    local listening=false
+    kb.MouseButton1Click:Connect(function() listening=true; kl.Text="..."; tw(kb,{BackgroundColor3=C.AccentDim}) end)
+    track(UserInputService.InputBegan:Connect(function(input)
+        if listening then
+            listening=false
+            if input.KeyCode~=Enum.KeyCode.Unknown then cfg[cfgKey]=input.KeyCode.Name; kl.Text=cfg[cfgKey]
+            else kl.Text=tostring(cfg[cfgKey]) end
+            tw(kb,{BackgroundColor3=C.Panel2})
+        end
+    end))
+end
+
+------------------------------------------------------------------------
+-- POPULATE TABS
+------------------------------------------------------------------------
+local function L(id) return panels[id].L end
+local function R(id) return panels[id].R end
+
+-- ESP
+secLabel(L("esp"),"Visibility")
+mkToggle(L("esp"),"Enable ESP","ESP")
+mkToggle(L("esp"),"Through Walls","ESPThroughWall")
+mkToggle(L("esp"),"Team Check","ESPTeamCheck")
+secLabel(L("esp"),"Box Style")
+mkToggle(L("esp"),"Show Box","ESPBox")
+mkToggle(L("esp"),"Fill Box","ESPFill")
+mkCycle (L("esp"),"Box Type","ESPBoxType",{"Outline","Corner"})
+secLabel(R("esp"),"Overlays")
+mkToggle(R("esp"),"Name","ESPName")
+mkToggle(R("esp"),"Distance","ESPDistance")
+mkToggle(R("esp"),"Health Bar","ESPHealth")
+mkToggle(R("esp"),"Tracers","ESPTracer")
+secLabel(R("esp"),"Range")
+mkSlider(R("esp"),"Max Distance","ESPMaxDist",100,5000,50," st")
+
+-- Aimbot
+secLabel(L("aimbot"),"Core")
+mkToggle(L("aimbot"),"Aimbot","Aimbot")
+mkToggle(L("aimbot"),"Team Check","AimbotTeamChk")
+mkToggle(L("aimbot"),"Wall Check","AimbotWallChk")
+mkToggle(L("aimbot"),"Show FOV","ShowFOV")
+mkToggle(L("aimbot"),"Lock Target","AimbotLock")
+secLabel(L("aimbot"),"Advanced")
+mkToggle(L("aimbot"),"Silent Aim","SilentAim")
+mkToggle(L("aimbot"),"TriggerBot","TriggerBot")
+mkToggle(L("aimbot"),"Velocity Predict","AimbotPredict")
+secLabel(R("aimbot"),"Settings")
+mkSlider(R("aimbot"),"FOV","AimbotFOV",20,800,5," px")
+mkSlider(R("aimbot"),"Smoothness","AimbotSmooth",1,30,1)
+mkSlider(R("aimbot"),"Predict Lead","AimbotPredMs",0,300,5," ms")
+mkSlider(R("aimbot"),"Trigger Delay","TriggerDelay",0,500,10," ms")
+mkCycle (R("aimbot"),"Aim Part","AimbotPart",{"Head","HumanoidRootPart"})
+mkCycle (R("aimbot"),"Aim Key","AimbotKey",{"RMB","LMB","Q","E","F","X"})
+
+-- Movement
+secLabel(L("move"),"Speed")
+mkToggle(L("move"),"Speed Hack","Speed",applySpeed)
+mkSlider(L("move"),"Walk Speed","SpeedVal",16,250,2,"",applySpeed)
+secLabel(L("move"),"Jump & Fly")
+mkToggle(L("move"),"Inf Jump","InfJump")
+mkToggle(L("move"),"Fly","Fly",setFly)
+mkSlider(L("move"),"Fly Speed","FlySpeed",10,500,5," st/s")
+secLabel(R("move"),"Collision")
+mkToggle(R("move"),"Noclip","Noclip",setNoclip)
+
+-- Visual
+secLabel(L("visual"),"Lighting")
+mkToggle(L("visual"),"Fullbright","Fullbright",setFullbright)
+secLabel(L("visual"),"Weapon")
+mkToggle(L("visual"),"No Recoil","NoRecoil")
+
+-- Misc
+secLabel(L("misc"),"Utility")
+mkToggle(L("misc"),"Anti-AFK","AntiAFK",setAntiAFK)
+mkKeybind(L("misc"),"Menu Key","AimbotKey")
+
+------------------------------------------------------------------------
+-- RIGHTSHIFT TOGGLE
+------------------------------------------------------------------------
+track(UserInputService.InputBegan:Connect(function(input,gp)
+    if input.KeyCode==Enum.KeyCode.RightShift then
+        Main.Visible=not Main.Visible
+        shadow.Visible=Main.Visible
+    end
+end))
+
+------------------------------------------------------------------------
+-- INIT
+------------------------------------------------------------------------
+switchTab("esp")
+
+------------------------------------------------------------------------
+-- UNLOAD
+------------------------------------------------------------------------
+local function unload()
+    if unloaded then return end; unloaded=true
+    for _,c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    table.clear(conns)
+    for p in pairs(espObjects) do removeESP(p) end
+    pcall(function() fovCircle:Remove() end); pcall(function() aimDot:Remove() end)
+    if flyBody then pcall(function() flyBody:Destroy() end); flyBody=nil end
+    if flyGyro then pcall(function() flyGyro:Destroy() end); flyGyro=nil end
+    setFullbright(false); setNoclip(false)
+    local hum=getHum()
+    if hum then hum.WalkSpeed=16; hum.PlatformStand=false end
+    pcall(function() SGui:Destroy() end); pcall(function() shadow:Destroy() end)
+    env.FullCheatUnload=nil
+end
+env.FullCheatUnload=unload
